@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Compatibility shim for ChatGPT connector registration and Codex MCP.
+
+ChatGPT connector registration can probe stdio MCP servers in ways that are
+valid for discovery but not fully supported by `codex mcp-server`, including
+duplicate `initialize` requests on the same transport and resource/prompt list
+requests. This shim sits in front of `codex mcp-server` and answers those
+registration-only requests while forwarding normal traffic unchanged.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+
+
+DEFAULT_CODEX_BIN = shutil.which("codex") or "codex"
+CODEX_BIN = os.environ.get("CODEX_BIN", DEFAULT_CODEX_BIN)
+DEBUG_LOG = os.environ.get("CODEX_MCP_WRAPPER_LOG")
+
+LOCAL_METHOD_RESULTS: dict[str, dict[str, Any]] = {
+    "prompts/list": {"prompts": []},
+    "resources/list": {"resources": []},
+    "resources/templates/list": {"resourceTemplates": []},
+}
+
+
+def debug(event: str, **attrs: Any) -> None:
+    if not DEBUG_LOG:
+        return
+
+    try:
+        log_dir = os.path.dirname(DEBUG_LOG)
+        if log_dir:
+            os.makedirs(log_dir, exist_ok=True)
+        safe_attrs = " ".join(f"{key}={value!r}" for key, value in attrs.items())
+        with open(DEBUG_LOG, "a", encoding="utf-8") as handle:
+            handle.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} {event} {safe_attrs}\n")
+    except OSError:
+        pass
+
+
+def write_json(stream: Any, payload: dict[str, Any]) -> None:
+    stream.write(json.dumps(payload, separators=(",", ":")) + "\n")
+    stream.flush()
+
+
+def write_line(stream: Any, line: str) -> None:
+    stream.write(line)
+    stream.flush()
+
+
+def main() -> int:
+    debug("wrapper_start")
+    child = subprocess.Popen(
+        [CODEX_BIN, "mcp-server"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+        env=os.environ.copy(),
+    )
+
+    def terminate_child(signum: int, _frame: Any) -> None:
+        debug("signal", signum=signum)
+        if child.poll() is None:
+            child.terminate()
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, terminate_child)
+    signal.signal(signal.SIGINT, terminate_child)
+
+    assert child.stdout is not None
+    assert child.stderr is not None
+    assert child.stdin is not None
+
+    initialize_ids: set[Any] = set()
+    cached_initialize_result: Any | None = None
+    initialized_forwarded = False
+    state = threading.Condition()
+    stdout_lock = threading.Lock()
+    child_stdin_lock = threading.Lock()
+
+    def send_stdout(payload: dict[str, Any]) -> None:
+        with stdout_lock:
+            write_json(sys.stdout, payload)
+
+    def send_child(payload: dict[str, Any]) -> None:
+        with child_stdin_lock:
+            write_json(child.stdin, payload)
+
+    def send_child_line(line: str) -> None:
+        with child_stdin_lock:
+            write_line(child.stdin, line)
+
+    def server_stdout_reader() -> None:
+        nonlocal cached_initialize_result
+
+        for line in child.stdout:
+            try:
+                message = json.loads(line)
+            except json.JSONDecodeError:
+                with stdout_lock:
+                    write_line(sys.stdout, line)
+                continue
+
+            response_id = message.get("id")
+            debug(
+                "child_response",
+                id=response_id,
+                has_result="result" in message,
+                has_error="error" in message,
+            )
+            if response_id in initialize_ids and "result" in message:
+                with state:
+                    cached_initialize_result = message["result"]
+                    initialize_ids.discard(response_id)
+                    state.notify_all()
+
+            send_stdout(message)
+
+    def server_stderr_reader() -> None:
+        for line in child.stderr:
+            write_line(sys.stderr, line)
+
+    stdout_thread = threading.Thread(target=server_stdout_reader, daemon=True)
+    stderr_thread = threading.Thread(target=server_stderr_reader, daemon=True)
+    stdout_thread.start()
+    stderr_thread.start()
+
+    for line in sys.stdin:
+        if child.poll() is not None:
+            break
+
+        try:
+            message = json.loads(line)
+        except json.JSONDecodeError:
+            send_child_line(line)
+            continue
+
+        method = message.get("method")
+        message_id = message.get("id")
+        debug("client_message", method=method, id=message_id)
+
+        if method in LOCAL_METHOD_RESULTS and message_id is not None:
+            debug("local_result", method=method, id=message_id)
+            send_stdout(
+                {
+                    "jsonrpc": "2.0",
+                    "id": message_id,
+                    "result": LOCAL_METHOD_RESULTS[method],
+                }
+            )
+            continue
+
+        if method == "initialize":
+            should_forward = False
+            local_result: Any | None = None
+
+            with state:
+                if cached_initialize_result is not None:
+                    local_result = cached_initialize_result
+                elif initialize_ids:
+                    while cached_initialize_result is None and child.poll() is None:
+                        state.wait(timeout=0.1)
+                    local_result = cached_initialize_result
+                else:
+                    initialize_ids.add(message_id)
+                    should_forward = True
+
+            if should_forward:
+                debug("forward_initialize", id=message_id)
+                send_child(message)
+                continue
+
+            if local_result is not None:
+                debug("cached_initialize", id=message_id)
+                send_stdout(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": message_id,
+                        "result": local_result,
+                    }
+                )
+                continue
+
+        if method == "notifications/initialized":
+            if initialized_forwarded:
+                debug("drop_duplicate_initialized")
+                continue
+            initialized_forwarded = True
+
+        debug("forward_client_message", method=method, id=message_id)
+        send_child(message)
+
+    if child.poll() is None:
+        try:
+            child.stdin.close()
+        except BrokenPipeError:
+            pass
+
+    return child.wait()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
